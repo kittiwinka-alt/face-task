@@ -1,8 +1,12 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getSupabaseAdmin } from "@/lib/supabase";
+import { checkDeviceKey } from "@/lib/auth-server";
 
 export async function POST(req: NextRequest) {
   try {
+    const devErr = checkDeviceKey(req);
+    if (devErr) return devErr;
+
     const body = await req.json();
     const { user_id, pose, embedding } = body || {};
 
@@ -19,6 +23,16 @@ export async function POST(req: NextRequest) {
 
     if (upsertErr) {
       return NextResponse.json({ error: upsertErr.message }, { status: 500 });
+    }
+
+    // ทำเครื่องหมายว่าภาพมุมมองนี้ถูกประมวลผลเป็น embedding จริงแล้ว
+    const { error: captureErr } = await sb
+      .from("face_captures")
+      .update({ status: "processed", error: null, processed_at: new Date().toISOString() })
+      .eq("user_id", user_id)
+      .eq("pose", pose);
+    if (captureErr) {
+      console.error("[faces/enroll] อัปเดตสถานะ face_captures ไม่สำเร็จ:", captureErr.message);
     }
 
     const { data: posesRows } = await sb

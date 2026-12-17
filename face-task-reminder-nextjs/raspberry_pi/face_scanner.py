@@ -7,6 +7,8 @@ from insightface.app import FaceAnalysis
 APP_URL = os.getenv("APP_URL", "http://localhost:3000")
 DEVICE_ID = os.getenv("DEVICE_ID", "pi-01")
 THRESHOLD = float(os.getenv("SIMILARITY_THRESHOLD", "0.45"))
+DEVICE_API_KEY = os.getenv("DEVICE_API_KEY", "")
+HEADERS = {"X-Device-Key": DEVICE_API_KEY} if DEVICE_API_KEY else {}
 
 def main():
     app = FaceAnalysis(name="buffalo_sc", providers=["CPUExecutionProvider"])
@@ -24,6 +26,7 @@ def main():
                 res = requests.post(
                     f"{APP_URL}/api/kiosk/scan",
                     json={"device_id": DEVICE_ID, "embedding": emb, "threshold": THRESHOLD},
+                    headers=HEADERS,
                     timeout=5,
                 )
                 print("Scan:", res.status_code, res.json())

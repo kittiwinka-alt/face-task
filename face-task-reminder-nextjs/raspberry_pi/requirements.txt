@@ -1,0 +1,7 @@
+# ไลบรารีสำหรับเครื่อง Raspberry Pi (Python 3.9 ถึง 3.11 แนะนำ)
+# บน Raspberry Pi OS บางรุ่นต้องติดตั้ง libgl1 และ libglib2.0-0 เพิ่มผ่าน apt ก่อน
+insightface>=0.7.3
+onnxruntime>=1.17.0
+opencv-python>=4.8.0
+numpy>=1.24.0,<2.0
+requests>=2.31.0

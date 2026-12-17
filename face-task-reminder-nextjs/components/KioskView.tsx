@@ -1,6 +1,7 @@
 "use client";
 
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
+import { QRCodeSVG } from "qrcode.react";
 import {
   ScanFace,
   Volume2,
@@ -10,8 +11,16 @@ import {
   Clock,
   Camera,
 } from "lucide-react";
+import {
+  buildSpokenMessage,
+  daysLeftUntil,
+  formatDueBadge,
+  formatScanTime,
+  isUrgentTask,
+} from "@/lib/format";
 
 type StatusLight = "idle" | "red" | "green";
+type ConnectionState = "checking" | "live" | "demo" | "error";
 
 interface TaskItem {
   id: string;
@@ -29,84 +38,46 @@ interface ScanResultState {
   spokenText: string;
 }
 
-function generateQrMatrix(text: string): boolean[][] {
-  const size = 21;
-  const matrix: boolean[][] = Array.from({ length: size }, () =>
-    Array.from({ length: size }, () => false)
-  );
-
-  const drawFinderPattern = (row: number, col: number) => {
-    for (let r = -1; r <= 7; r++) {
-      for (let c = -1; c <= 7; c++) {
-        const rr = row + r;
-        const cc = col + c;
-        if (rr < 0 || rr >= size || cc < 0 || cc >= size) continue;
-        const isBorder = r === 0 || r === 6 || c === 0 || c === 6;
-        const isCenter = r >= 2 && r <= 4 && c >= 2 && c <= 4;
-        const isQuiet = r === -1 || r === 7 || c === -1 || c === 7;
-        matrix[rr][cc] = isQuiet ? false : isBorder || isCenter;
-      }
-    }
-  };
-
-  drawFinderPattern(0, 0);
-  drawFinderPattern(0, size - 7);
-  drawFinderPattern(size - 7, 0);
-
-  for (let i = 8; i < size - 8; i++) {
-    matrix[6][i] = i % 2 === 0;
-    matrix[i][6] = i % 2 === 0;
-  }
-
-  let hash = 2166136261;
-  for (let i = 0; i < text.length; i++) {
-    hash ^= text.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
-  }
-
-  let bitIndex = 0;
-  for (let r = 0; r < size; r++) {
-    for (let c = 0; c < size; c++) {
-      const inTopLeft = r < 8 && c < 8;
-      const inTopRight = r < 8 && c >= size - 8;
-      const inBottomLeft = r >= size - 8 && c < 8;
-      const inTiming = r === 6 || c === 6;
-      if (inTopLeft || inTopRight || inBottomLeft || inTiming) continue;
-
-      const mix = (hash >>> (bitIndex % 24)) ^ ((r * 31 + c * 17 + bitIndex) & 255);
-      matrix[r][c] = (mix & 1) === 1;
-      bitIndex++;
-    }
-  }
-
-  return matrix;
+interface KioskTaskDto {
+  id: string;
+  title: string;
+  due_at: string;
+  priority: "high" | "mid" | "low";
+  status: "todo" | "doing" | "done";
 }
 
-function QrCodeBox({ value, label = "MY TASKS" }: { value: string; label?: string }) {
-  const matrix = useMemo(() => generateQrMatrix(value), [value]);
+interface KioskScanDto {
+  id: number;
+  result: "pending" | "clear" | "cooldown" | "unknown";
+  scanned_at: string;
+  display_allowed: boolean;
+  speak_allowed: boolean;
+  user: { id: string; full_name: string; role: "admin" | "user" } | null;
+  tasks: KioskTaskDto[];
+}
 
+interface KioskStateResponse {
+  configured: boolean;
+  scan: KioskScanDto | null;
+  error?: string;
+}
+
+const POLL_INTERVAL_MS = 2000;
+const INITIAL_SCAN_FRESH_MS = 60 * 1000;
+
+function QrCodeBox({ value, label = "MY TASKS" }: { value: string; label?: string }) {
   return (
     <div className="bg-white border border-blue-200 rounded-xl p-2.5 flex flex-col items-center justify-center shrink-0">
-      <svg
-        viewBox={`0 0 ${matrix.length} ${matrix.length}`}
-        className="w-20 h-20 xl:w-24 xl:h-24 text-blue-950"
+      <QRCodeSVG
+        value={value}
+        size={88}
+        level="M"
+        marginSize={0}
+        bgColor="#ffffff"
+        fgColor="#172554"
+        className="w-20 h-20 xl:w-24 xl:h-24"
         aria-label={`QR Code สำหรับ ${value}`}
-      >
-        {matrix.map((row, rIdx) =>
-          row.map((cell, cIdx) =>
-            cell ? (
-              <rect
-                key={`${rIdx}-${cIdx}`}
-                x={cIdx}
-                y={rIdx}
-                width={1}
-                height={1}
-                fill="currentColor"
-              />
-            ) : null
-          )
-        )}
-      </svg>
+      />
       <span className="mt-1 text-[10px] font-bold tracking-wider text-blue-900 uppercase">
         {label}
       </span>
@@ -119,6 +90,9 @@ export default function KioskView() {
   const [cameraStreamUrl, setCameraStreamUrl] = useState<string>("");
   const [cameraConnected, setCameraConnected] = useState<boolean>(false);
   const utteranceQueueRef = useRef<SpeechSynthesisUtterance[]>([]);
+  const lastScanIdRef = useRef<number | null>(null);
+  const [connection, setConnection] = useState<ConnectionState>("checking");
+  const [connectionError, setConnectionError] = useState<string>("");
   const [scanData, setScanData] = useState<ScanResultState>({
     statusLight: "idle",
     userName: "รอการสแกนใบหน้า",
@@ -166,59 +140,80 @@ export default function KioskView() {
       return;
     }
 
-    const synth = window.speechSynthesis;
-    synth.cancel();
-    utteranceQueueRef.current = [];
+    try {
+      const synth = window.speechSynthesis;
+      synth.cancel();
+      utteranceQueueRef.current = [];
 
-    const thaiVoice = findThaiVoice();
-    const parts = text
-      .split(/(?<=ค่ะ|คะ|ครับ|ค่ะ\s|คะ\s|ครับ\s)/)
-      .map((s) => s.trim())
-      .filter(Boolean);
+      const thaiVoice = findThaiVoice();
+      const parts = text
+        .split(/(?<=ค่ะ|คะ|ครับ|ค่ะ\s|คะ\s|ครับ\s)/)
+        .map((s) => s.trim())
+        .filter(Boolean);
 
-    const chunks = parts.length > 0 ? parts : [text];
+      const chunks = parts.length > 0 ? parts : [text];
 
-    chunks.forEach((chunk) => {
-      const utterance = new SpeechSynthesisUtterance(chunk);
-      utterance.lang = "th-TH";
-      utterance.rate = 0.98;
-      utterance.pitch = 1.0;
-      if (thaiVoice) {
-        utterance.voice = thaiVoice;
-      }
-      utteranceQueueRef.current.push(utterance);
-      synth.speak(utterance);
-    });
-  };
-
-  const formatNow = () => {
-    const now = new Date();
-    return now.toTimeString().slice(0, 8);
-  };
-
-  const buildSpokenMessage = (userName: string, dueWithin3DaysCount: number) => {
-    const cleanName = userName.trim();
-    if (dueWithin3DaysCount > 0) {
-      return `สวัสดีค่ะ ${cleanName} คุณมีงานค้างที่ใกล้ถึงกำหนดส่งภายใน 3 วัน ${dueWithin3DaysCount} งานค่ะ งานอื่นสามารถเข้าไปดูได้ที่เว็บไซต์ผ่านคิวอาร์โค้ดค่ะ`;
+      chunks.forEach((chunk) => {
+        const utterance = new SpeechSynthesisUtterance(chunk);
+        utterance.lang = "th-TH";
+        utterance.rate = 0.98;
+        utterance.pitch = 1.0;
+        if (thaiVoice) {
+          utterance.voice = thaiVoice;
+        }
+        utteranceQueueRef.current.push(utterance);
+        synth.speak(utterance);
+      });
+    } catch {
+      // เครื่องที่ไม่มีเสียงพูดหรือเบราว์เซอร์ไม่อนุญาต: หน้าจอยังแสดงผลตามปกติ
     }
-    return `สวัสดีค่ะ ${cleanName} คุณไม่มีงานค้างที่ใกล้ถึงกำหนดส่งภายใน 3 วันค่ะ สามารถเข้าไปดูงานทั้งหมดได้ที่เว็บไซต์ผ่านคิวอาร์โค้ดค่ะ`;
   };
 
-  const handleSimulateScan = (allUserTasks: TaskItem[], detectedUser = "คุณกิตติวิน แก้วเพีย") => {
-    const timeStr = formatNow();
-    const filteredWithin3Days = allUserTasks.filter((t) => t.daysLeft <= 3);
-    const dueCount = filteredWithin3Days.length;
-    const spoken = buildSpokenMessage(detectedUser, dueCount);
+  const applyScan = (scan: KioskScanDto, announce: boolean) => {
+    if (!scan.user) return;
+    if (scan.result !== "pending" && scan.result !== "clear") return;
+
+    const timeStr = formatScanTime(scan.scanned_at);
+
+    // ผู้ใช้ปิดการแสดงผลบนหน้าจอไว้: แจ้งเพียงว่าตรวจพบผู้ใช้งาน ไม่เปิดเผยชื่องานหรือเสียง
+    if (!scan.display_allowed) {
+      if (announce) {
+        setScanData({
+          statusLight: "idle",
+          userName: "ตรวจพบผู้ใช้งาน",
+          roleLabel: `ปิดการแสดงผลบนหน้าจอไว้ · สแกนเวลา ${timeStr}`,
+          scannedAt: timeStr,
+          urgentTasks: [],
+          spokenText: "ผู้ใช้นี้ปิดการแสดงผลบนหน้าจอไว้",
+        });
+      }
+      return;
+    }
+
+    const urgentTasks: TaskItem[] = scan.tasks
+      .filter((t) => isUrgentTask(t.due_at))
+      .map((t) => ({
+        id: t.id,
+        title: t.title,
+        dueLabel: formatDueBadge(t.due_at),
+        daysLeft: daysLeftUntil(t.due_at),
+      }));
+
+    const dueCount = urgentTasks.length;
+    const spoken = buildSpokenMessage(scan.user.full_name, dueCount);
 
     setScanData({
       statusLight: dueCount > 0 ? "red" : "green",
-      userName: detectedUser,
-      roleLabel: `ผู้ใช้งานระบบ · สแกนเวลา ${timeStr}`,
+      userName: scan.user.full_name,
+      roleLabel: `${scan.user.role === "admin" ? "ผู้ดูแลระบบ" : "ผู้ใช้งานระบบ"} · สแกนเวลา ${timeStr}`,
       scannedAt: timeStr,
-      urgentTasks: filteredWithin3Days,
+      urgentTasks,
       spokenText: spoken,
     });
-    speakThai(spoken);
+
+    if (announce && scan.speak_allowed) {
+      speakThai(spoken);
+    }
   };
 
   const handleSetCameraStream = (url: string) => {
@@ -232,18 +227,73 @@ export default function KioskView() {
     if (typeof window !== "undefined") {
       (
         window as unknown as {
-          simulateScan?: (tasks: TaskItem[], userName?: string) => void;
-          setCameraStream?: (url: string) => void;
-        }
-      ).simulateScan = handleSimulateScan;
-
-      (
-        window as unknown as {
           setCameraStream?: (url: string) => void;
         }
       ).setCameraStream = handleSetCameraStream;
     }
   });
+
+  // ดึงผลสแกนล่าสุดจากอุปกรณ์เป็นระยะ แล้วพูด/อัปเดตหน้าจอเมื่อมีรายการสแกนใหม่เท่านั้น
+  useEffect(() => {
+    let cancelled = false;
+    let timer: number | null = null;
+
+    const poll = async () => {
+      try {
+        const res = await fetch("/api/kiosk/state", { cache: "no-store" });
+        const data = (await res.json()) as KioskStateResponse;
+        if (cancelled) return;
+
+        if (!res.ok || data.error) {
+          setConnection("error");
+          setConnectionError(data.error || `เซิร์ฟเวอร์ตอบกลับ ${res.status}`);
+          return;
+        }
+        setConnectionError("");
+
+        if (!data.configured) {
+          setConnection("demo");
+          return;
+        }
+        setConnection("live");
+
+        const scan = data.scan;
+        if (!scan) return;
+
+        if (lastScanIdRef.current === null) {
+          // รอบแรกหลังเปิดหน้าจอ: แสดงผลสแกนล่าสุดเฉพาะที่เพิ่งเกิดขึ้น ไม่พูดซ้ำ
+          lastScanIdRef.current = scan.id;
+          const ageMs = Date.now() - new Date(scan.scanned_at).getTime();
+          if (ageMs >= 0 && ageMs <= INITIAL_SCAN_FRESH_MS) {
+            applyScan(scan, false);
+          }
+          return;
+        }
+
+        if (scan.id !== lastScanIdRef.current) {
+          lastScanIdRef.current = scan.id;
+          applyScan(scan, true);
+        }
+      } catch {
+        if (!cancelled) {
+          setConnection("error");
+          setConnectionError("เชื่อมต่อเซิร์ฟเวอร์ไม่ได้");
+        }
+      } finally {
+        if (!cancelled) {
+          timer = window.setTimeout(() => void poll(), POLL_INTERVAL_MS);
+        }
+      }
+    };
+
+    void poll();
+
+    return () => {
+      cancelled = true;
+      if (timer) window.clearTimeout(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const initials = scanData.userName.replace(/^คุณ/, "").trim().slice(0, 2);
   const dueWithin3DaysTasks = scanData.urgentTasks.length;
@@ -277,9 +327,45 @@ export default function KioskView() {
           </div>
         </div>
 
-        <div className="hidden md:flex items-center gap-2 px-3 py-1 rounded-full bg-orange-50 border border-orange-200 shrink-0">
-          <span className="inline-block w-2 h-2 rounded-full bg-orange-500" />
-          <span className="text-xs font-semibold text-orange-700">มทร.อีสาน วขก.</span>
+        <div className="flex items-center gap-2 shrink-0">
+          <div
+            title={connection === "error" ? connectionError : undefined}
+            className={`flex items-center gap-2 px-3 py-1 rounded-full border ${
+              connection === "live"
+                ? "bg-emerald-50 border-emerald-200 text-emerald-700"
+                : connection === "demo"
+                ? "bg-orange-50 border-orange-200 text-orange-700"
+                : connection === "error"
+                ? "bg-red-50 border-red-200 text-red-700"
+                : "bg-slate-50 border-slate-200 text-slate-600"
+            }`}
+          >
+            <span
+              className={`inline-block w-2 h-2 rounded-full ${
+                connection === "live"
+                  ? "bg-emerald-500"
+                  : connection === "demo"
+                  ? "bg-orange-500"
+                  : connection === "error"
+                  ? "bg-red-500"
+                  : "bg-slate-400 animate-pulse"
+              }`}
+            />
+            <span className="text-[11px] sm:text-xs font-semibold whitespace-nowrap">
+              {connection === "live"
+                ? "ออนไลน์ · รับผลสแกนจริง"
+                : connection === "demo"
+                ? "โหมดสาธิต · ยังไม่เชื่อมต่อ Supabase"
+                : connection === "error"
+                ? `ขาดการเชื่อมต่อ${connectionError ? `: ${connectionError}` : ""}`
+                : "กำลังตรวจสอบการเชื่อมต่อ..."}
+            </span>
+          </div>
+
+          <div className="hidden lg:flex items-center gap-2 px-3 py-1 rounded-full bg-orange-50 border border-orange-200">
+            <span className="inline-block w-2 h-2 rounded-full bg-orange-500" />
+            <span className="text-xs font-semibold text-orange-700">มทร.อีสาน วขก.</span>
+          </div>
         </div>
       </header>
 

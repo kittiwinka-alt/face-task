@@ -1,13 +1,18 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getSupabaseAdmin } from "@/lib/supabase";
+import { checkDeviceKey } from "@/lib/auth-server";
 import { sortTasksByUrgency } from "@/lib/tasks";
 import { sendTaskEmail } from "@/lib/email";
+import { buildScanReminderLineMessage, pushLineMessage } from "@/lib/line";
 import { TaskItem } from "@/lib/types";
 
 const cooldownSec = Number(process.env.SCAN_COOLDOWN_SECONDS || "30");
 
 export async function POST(req: NextRequest) {
   try {
+    const devErr = checkDeviceKey(req);
+    if (devErr) return devErr;
+
     const body = await req.json();
     const deviceId = String(body?.device_id || "pi-01");
     const embedding = body?.embedding;
@@ -95,6 +100,17 @@ export async function POST(req: NextRequest) {
         profile.full_name || profile.email,
         `ตรวจพบการสแกนใบหน้าที่ ${deviceId} — คุณมีงานค้าง ${pendingTasks.length} รายการ`,
         pendingTasks
+      );
+    }
+
+    if (resultStatus === "pending" && profile?.notify_line !== false && profile?.line_user_id) {
+      await pushLineMessage(
+        profile.line_user_id,
+        buildScanReminderLineMessage(
+          profile.full_name || profile.email || "ผู้ใช้งาน",
+          deviceId,
+          pendingTasks
+        )
       );
     }
 
